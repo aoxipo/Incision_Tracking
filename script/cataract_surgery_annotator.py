@@ -306,6 +306,7 @@ class CataractAnnotator:
         self.drag_moved = False
         self.undo_stack = []
         self.redo_stack = []
+        self.clipboard_incision = None   # Ctrl+C 复制的切口（跨帧粘贴用）
 
         # 变量
         self.visibility_var = tk.StringVar(value="清晰可见")
@@ -326,6 +327,7 @@ class CataractAnnotator:
         self.occlusion_vars = {key: tk.BooleanVar(value=False) for key, _ in OCCLUSION_KEYS}
         self.video_info_var = tk.StringVar(value="尚未加载视频")
         self.file_info_var = tk.StringVar(value="尚未加载标注文件")
+        self.clipboard_info_var = tk.StringVar(value="剪贴板：空")
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -338,6 +340,11 @@ class CataractAnnotator:
         self.root.bind("<Control-s>", lambda e: self.save_json())
         self.root.bind("<Control-z>", lambda e: self.undo())
         self.root.bind("<Control-y>", lambda e: self.redo())
+        # 跨帧复制选中的切口：Ctrl+C 复制、Ctrl+V 粘贴到当前帧
+        for seq in ("<Control-c>", "<Control-C>"):
+            self.root.bind(seq, self.copy_selected_incision)
+        for seq in ("<Control-v>", "<Control-V>"):
+            self.root.bind(seq, self.paste_incision)
         # 删除当前框：Backspace / Delete（文本框内编辑文字时不截取）
         self.root.bind("<BackSpace>", self.on_shortcut_delete)
         self.root.bind("<Delete>", self.on_shortcut_delete)
@@ -416,7 +423,8 @@ class CataractAnnotator:
         self.status = ttk.Label(
             self.root, relief="sunken", anchor="w",
             text="快捷键：←/→ 单帧，PgUp/PgDn 前后30帧，Ctrl+S 保存，Ctrl+Z 撤销，Ctrl+Y 重做，"
-                 "Backspace/Delete 删除当前框。  鼠标：空白处拖动新建框；框内拖动移动；拖角/边缩放；单击选中；右键菜单。")
+                 "Backspace/Delete 删除当前框，Ctrl+C 复制选中切口、Ctrl+V 粘贴到当前帧。"
+                 "  鼠标：空白处拖动新建框；框内拖动移动；拖角/边缩放；单击选中；右键菜单。")
         self.status.pack(fill="x", side="bottom")
 
     def _build_frame_tab(self):
@@ -514,6 +522,8 @@ class CataractAnnotator:
         btn_rows = (
             (("新建矩形框", self.add_box_at_center),
              ("移到画面中心", self.center_current_box)),
+            (("复制 Ctrl+C", self.copy_selected_incision),
+             ("粘贴 Ctrl+V", self.paste_incision)),
             (("复制到下一帧", self.copy_to_next_frame),
              ("复制到下一已标帧", self.copy_to_next_annotated_frame)),
             (("删除当前框", self.delete_incision),
@@ -527,6 +537,8 @@ class CataractAnnotator:
             for col, (text, cmd) in enumerate(pair):
                 ttk.Button(actions, text=text, command=cmd, width=13).grid(
                     row=row, column=col, sticky="ew", padx=1, pady=1)
+        ttk.Label(actions, textvariable=self.clipboard_info_var, foreground="#0050A0",
+                  wraplength=330).grid(row=len(btn_rows), column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         ttk.Label(right, text="本帧切口框（双击项可查看坐标；红=未绘制 橙=AI低置信度 灰=非清晰可见）",
                   wraplength=340).pack(anchor="w", pady=(8, 0))
@@ -727,6 +739,8 @@ class CataractAnnotator:
         self.saved_payload = {}
         self.undo_stack.clear()
         self.redo_stack.clear()
+        self.clipboard_incision = None
+        self.clipboard_info_var.set("剪贴板：空")
         self.dirty = False
         self.incision_items = []
         self.selected_incision_index = None
@@ -1538,10 +1552,16 @@ class CataractAnnotator:
             self.render()
         menu = tk.Menu(self, tearoff=0)
         if idx is not None:
-            menu.add_command(label="删除此框", command=self.delete_incision)
+            menu.add_command(label="复制此框（Ctrl+C）", command=self.copy_selected_incision)
+            menu.add_command(label="粘贴到当前帧（Ctrl+V）", command=self.paste_incision)
+            menu.add_separator()
+            menu.add_command(label="删除此框（Backspace）", command=self.delete_incision)
             menu.add_command(label="删除前一帧的框", command=self.delete_prev_frame_box)
             menu.add_command(label="删除后一帧的框", command=self.delete_next_frame_box)
             menu.add_command(label="复制此框到下一帧", command=self.copy_to_next_frame)
+            menu.add_separator()
+        else:
+            menu.add_command(label="粘贴到当前帧（Ctrl+V）", command=self.paste_incision)
             menu.add_separator()
         menu.add_command(label="在此新建矩形框（60×60）", command=lambda: self.add_box_at(point))
         menu.add_command(label="把当前框居中", command=self.center_current_box)
@@ -1792,6 +1812,139 @@ class CataractAnnotator:
             messagebox.showinfo("提示", "之后没有其它带框的标注帧。")
             return
         self._copy_to(target)
+
+    def _copy_to(self, target):
+        self._paste_into(target, overwrite=False)
+
+    # --------- Ctrl+C / Ctrl+V：跨帧复制选中的切口 ---------
+    def copy_selected_incision(self, event=None):
+        """复制当前选中的切口（每次按键都会用最新位置刷新剪贴板）。"""
+        if self._focus_in_entry():
+            return None
+        inc = self.selected_incision
+        if inc is None:
+            self.status.config(text="没有选中的切口可复制。")
+            return "break"
+        self._apply_selected_incision_controls()
+        self.clipboard_incision = copy.deepcopy({k: v for k, v in inc.items() if not k.startswith("_")})
+        self.clipboard_incision["id"] = inc.get("id") or "切口"
+        self.clipboard_info_var.set(f"已复制 {self.clipboard_incision['id']}（来自帧 {self.frame_id}），"
+                                    f"到目标帧按 Ctrl+V 粘贴")
+        self.status.config(text=f"已复制 {self.clipboard_incision['id']}（帧 {self.frame_id}），"
+                                f"到目标帧按 Ctrl+V 粘贴。")
+        return "break"
+
+    def paste_incision(self, event=None):
+        """把剪贴板中的切口粘贴到当前帧（追加，不覆盖已有框）。"""
+        if self._focus_in_entry():
+            return None
+        self._paste_into(self.frame_id, overwrite=False, from_clipboard=True)
+        return "break"
+
+    def _paste_into(self, target, overwrite=False, from_clipboard=False):
+        if target > max(0, self.total_frames - 1):
+            messagebox.showinfo("提示", "已到视频最后一帧。")
+            return False
+        if from_clipboard:
+            template = getattr(self, "clipboard_incision", None)
+            if template is None:
+                messagebox.showinfo("提示", "剪贴板里还没有切口，请先选中切口并按 Ctrl+C。")
+                return False
+            sources = [template]
+        else:
+            if not self.incision_items:
+                messagebox.showinfo("提示", "当前帧没有可复制的框。")
+                return False
+            sources = [dict(inc) for inc in self.incision_items]
+        same_frame = target == self.frame_id
+        if not same_frame:
+            self._commit_current_frame()
+        rec = self.annotations.get(str(target))
+        existing = list(rec.get("incisions") or []) if rec else []
+        if existing and overwrite and not messagebox.askyesno(
+                "确认", f"帧 {target} 已有 {len(existing)} 个框，是否用当前帧的框覆盖？"):
+            return False
+        if same_frame and self.current_bgr is None:
+            messagebox.showinfo("提示", "尚未打开视频，无法粘贴到当前帧。")
+            return False
+        self._push_undo(self._snapshot(target))
+        used_ids = {it.get("id") for it in existing}
+        pasted = []
+        for src in sources:
+            new = new_incision(box=src.get("bbox"),
+                               **{k: v for k, v in src.items() if k in COPYABLE_FIELDS and k != "id"})
+            base_id = str(src.get("id") or "切口")
+            new["id"] = self._unique_incision_id(used_ids, base_id)
+            used_ids.add(new["id"])
+            new["contour"] = src.get("contour")
+            if new.get("annotation_source") and "AI" in str(new.get("annotation_source")):
+                new["annotation_source"] = f"{new['annotation_source']}→人工校正"
+            else:
+                new["annotation_source"] = "人工标注（复制）"
+            new["visibility_state"] = src.get("visibility_state", "清晰可见")
+            new["location_source"] = src.get("location_source", "直接观察")
+            refresh_center(new)
+            pasted.append(new)
+        items = pasted if overwrite else existing + pasted
+        if same_frame:
+            self.incision_items.extend(pasted)
+            self.selected_incision_index = len(self.incision_items) - 1
+            self._sync_incision_list()
+            self._load_selected_incision_controls()
+            self.render()
+            self.loading_controls = False
+            self._commit_current_frame()
+        else:
+            if not isinstance(rec, dict):
+                # 目标帧为空：阶段名按时间线取，避免把源帧（AI）阶段串到别的阶段
+                rec = {
+                    "frame_index": target,
+                    "timestamp_seconds": round(target / self.fps, 3) if self.fps else None,
+                    "phase": self._phase_at(target),
+                    "incisions": [],
+                    "occlusion": {"reasons": [], "description": ""},
+                    "tissue": {"area": None, "shape": None},
+                    "annotation_quality": {"is_valid": False, "note": ""},
+                }
+            elif rec.get("timestamp_seconds") is None:
+                rec["timestamp_seconds"] = round(target / self.fps, 3) if self.fps else None
+            if not rec.get("phase"):
+                rec["phase"] = self._phase_at(target)
+            rec.setdefault("occlusion", {"reasons": [], "description": ""})
+            rec.setdefault("tissue", {"area": None, "shape": None})
+            rec.setdefault("annotation_quality", {"is_valid": False, "note": ""})
+            rec["incisions"] = items
+            self.annotations[str(target)] = rec
+            self.annotations[str(target)] = rec
+            self.load_frame(target)
+            self._load_annotation_into_controls()
+            self.render()
+        self.dirty = True
+        self.update_frame_summary()
+        self.refresh_progress()
+        self.status.config(text=f"已粘贴 {len(pasted)} 个框到帧 {target}（新增编号 "
+                                f"{', '.join(x['id'] for x in pasted)}）。")
+        return True
+
+    @staticmethod
+    def _unique_incision_id(used, base):
+        """粘贴时若编号重复则加后缀，避免同一帧出现两个相同 id。"""
+        if base not in used:
+            return base
+        n = 2
+        while f"{base}_{n:02d}" in used:
+            n += 1
+        return f"{base}_{n:02d}"
+
+    def clear_incision_clipboard(self):
+        self.clipboard_incision = None
+        self.clipboard_info_var.set("剪贴板：空")
+        self.status.config(text="已清空切口剪贴板。")
+
+    def _focus_in_entry(self):
+        """光标在输入框时让 Ctrl+C / Ctrl+V 保持文本复制粘贴功能。"""
+        widget = self.root.focus_get()
+        return self._is_text_input(widget)
 
     def _copy_to(self, target):
         if target > max(0, self.total_frames - 1):
