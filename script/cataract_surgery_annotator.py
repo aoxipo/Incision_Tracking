@@ -348,6 +348,53 @@ class CataractAnnotator:
         # 删除当前框：Backspace / Delete（文本框内编辑文字时不截取）
         self.root.bind("<BackSpace>", self.on_shortcut_delete)
         self.root.bind("<Delete>", self.on_shortcut_delete)
+        # 鼠标滚轮兜底：焦点不在画布上（例如刚点击过按钮）时，滚轮同样用于切换帧，
+        # 但右侧滚动面板内仍保持原滚动行为。
+        self.root.bind_all("<MouseWheel>", self.on_wheel_frame, add="+")
+        self.root.bind_all("<Button-4>", self.on_wheel_frame, add="+")
+        self.root.bind_all("<Button-5>", self.on_wheel_frame, add="+")
+
+    def on_wheel_frame(self, event=None):
+        """滚轮向上=上一帧，向下=下一帧；按住 Shift 改为每次 10 帧，Ctrl 为 1 秒。"""
+        if self.cap is None:
+            return None
+        widget = getattr(event, "widget", None)
+        if self._inside_right_panel(widget):
+            return None          # 交给右侧面板自身的滚动处理
+        if self._is_text_input(widget) or isinstance(widget, (tk.Listbox, ttk.Treeview)):
+            return None          # 列表/表格/输入框保留自身滚动行为
+        num = getattr(event, "num", None)
+        if num == 4:
+            steps = 1
+        elif num == 5:
+            steps = -1
+        else:
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return None
+            steps = -1 if delta > 0 else 1
+            # print(delta)
+        # state = getattr(event, "state", 0) or 0
+        # print(steps)
+        self.step_frame(steps)
+
+        # if state & 0x0004:       # Shift：每次 10 帧
+        #     self.step_frame(steps * 10)
+        # elif state & 0x0008:     # Ctrl：每次 1 秒
+        #     self.step_seconds(steps)
+        # else:
+        #     self.step_frame(steps)
+
+        return "break"
+
+    def _inside_right_panel(self, widget):
+        """判断控件是否位于右侧可滚动面板内（那里滚轮用于滚动内容）。"""
+        panel = getattr(self, "right_scroll_canvas", None)
+        while widget is not None:
+            if widget is panel:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
 
     def on_shortcut_delete(self, event=None):
         """快捷键删除当前选中的框；在输入框/文本框中仍保留原删除文字功能。"""
@@ -442,6 +489,11 @@ class CataractAnnotator:
         self.canvas.bind("<Motion>", self.on_canvas_motion)
         self.canvas.bind("<Button-3>", self.on_right_click)
         self.canvas.bind("<Configure>", self.on_canvas_resize)
+        # 鼠标滚轮：上下滚动切换上一帧 / 下一帧（Windows / macOS 用 <MouseWheel>，Linux 用 Button-4/5）
+        self.canvas.bind("<MouseWheel>", self.on_wheel_frame)
+        self.canvas.bind("<Button-4>", self.on_wheel_frame)
+        self.canvas.bind("<Button-5>", self.on_wheel_frame)
+        self.canvas.bind("<Enter>", lambda e: self.canvas.focus_set())
 
         nav = ttk.Frame(left, padding=3)
         nav.pack(fill="x")
@@ -480,6 +532,7 @@ class CataractAnnotator:
         right_shell.pack(side="right", fill="y")
         right_shell.pack_propagate(False)
         right_canvas = tk.Canvas(right_shell, highlightthickness=0, width=370)
+        self.right_scroll_canvas = right_canvas      # 供滚轮逻辑判断“是否在右侧面板内”
         right_scrollbar = ttk.Scrollbar(right_shell, orient="vertical", command=right_canvas.yview)
         right_canvas.configure(yscrollcommand=right_scrollbar.set)
         right_scrollbar.pack(side="right", fill="y")
@@ -490,6 +543,7 @@ class CataractAnnotator:
         right_canvas.bind("<Configure>", lambda e: right_canvas.itemconfigure(right_window, width=e.width))
 
         def _on_wheel(event):
+            # 右侧面板内的滚轮只滚动面板内容，不切换帧。
             if getattr(event, "delta", 0):
                 right_canvas.yview_scroll(int(-event.delta / 120), "units")
             elif getattr(event, "num", None) == 4:
@@ -498,19 +552,24 @@ class CataractAnnotator:
                 right_canvas.yview_scroll(1, "units")
             return "break"
 
-        def _bind_wheel(_e=None):
-            right_canvas.bind_all("<MouseWheel>", _on_wheel)
-            right_canvas.bind_all("<Button-4>", _on_wheel)
-            right_canvas.bind_all("<Button-5>", _on_wheel)
+        # 不再使用 bind_all 全局接管：焦点移到其它控件（例如右侧按钮）时，全局绑定会残留，
+        # 导致滚轮被当成“滚动右侧面板”而看起来没反应。确认事件确实发生在右栏内才处理。
+        def _bind_wheel(widget):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(seq, _on_wheel)
 
-        def _unbind_wheel(_e=None):
-            right_canvas.unbind_all("<MouseWheel>")
-            right_canvas.unbind_all("<Button-4>")
-            right_canvas.unbind_all("<Button-5>")
+        def _bind_wheel_recursive(widget):
+            try:
+                _bind_wheel(widget)
+                for child in widget.winfo_children():
+                    _bind_wheel_recursive(child)
+            except tk.TclError:
+                pass
 
-        for widget in (right_canvas, right):
-            widget.bind("<Enter>", _bind_wheel)
-            widget.bind("<Leave>", _unbind_wheel)
+        _bind_wheel(right_canvas)
+        _bind_wheel_recursive(right)
+        # 面板动态新增的子控件也把滚轮交给面板滚动，避免被当成“切换帧”。
+        right.bind("<Map>", lambda e: _bind_wheel(e.widget), add="+")
 
         ttk.Label(right, text="切口矩形框", font=("", 12, "bold")).pack(anchor="w", pady=(0, 3))
 
@@ -845,7 +904,7 @@ class CataractAnnotator:
 
     def _find_annotation_file(self, video_path):
         stem = Path(video_path).stem
-        names = [f"{stem}_标注.json", f"{stem}_annotations.json"]
+        names = [f"{stem}_标注.json", f"{stem}_annotations.json", f"{stem}.json"]
         for folder in self._annotation_dirs(video_path):
             for name in names:
                 cand = folder / name
@@ -1736,7 +1795,7 @@ class CataractAnnotator:
 
     def delete_incision(self):
         if self.selected_incision is None:
-            messagebox.showinfo("提示", "当前没有选中的框。")
+            # messagebox.showinfo("提示", "当前没有选中的框。")
             return
         self._push_undo()
         self._remove_current_box()
