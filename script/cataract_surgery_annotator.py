@@ -307,6 +307,7 @@ class CataractAnnotator:
         self.undo_stack = []
         self.redo_stack = []
         self.clipboard_incision = None   # Ctrl+C 复制的切口（跨帧粘贴用）
+        self._suppress_commit = False    # 切换/替换标注数据时，禁止把旧界面内容写回新数据
 
         # 变量
         self.visibility_var = tk.StringVar(value="清晰可见")
@@ -876,7 +877,7 @@ class CataractAnnotator:
         self.refresh_summary()
         self.refresh_progress()
         self._apply_selected_phase_score()
-        self.load_frame(start)
+        self._load_frame_without_commit(start)
 
         # 载入结果提示（与 V2.2 一致：自动加载已有标注时告知用户）
         if self.annotations:
@@ -1011,7 +1012,7 @@ class CataractAnnotator:
             self.refresh_event_tree()
             self.refresh_summary()
             self.refresh_progress()
-            self.load_frame(self.frame_id)
+            self._load_frame_without_commit(self.frame_id)
 
     def _guess_video(self, payload, json_path):
         candidates = []
@@ -1058,7 +1059,7 @@ class CataractAnnotator:
         self.refresh_event_tree()
         self.refresh_summary()
         self.refresh_progress()
-        self.load_frame(self.frame_id if str(self.frame_id) in self.annotations or self.cap else 0)
+        self._load_frame_without_commit(self.frame_id if str(self.frame_id) in self.annotations or self.cap else 0)
 
     def save_json(self):
         if self.cap is None:
@@ -1190,6 +1191,21 @@ class CataractAnnotator:
 
     def _current_record(self):
         return self.annotations.get(str(self.frame_id))
+
+    def _load_frame_without_commit(self, frame_id=None):
+        """标注数据被替换（打开新 JSON / 重新加载 / 推理合并）后刷新画面。
+
+        此时界面上的框属于旧数据，绝不能回写到新标注里，因此加载期间禁止提交。
+        """
+        if self.cap is None:
+            return
+        if frame_id is None:
+            frame_id = self.frame_id
+        self._suppress_commit = True
+        try:
+            self.load_frame(frame_id)
+        finally:
+            self._suppress_commit = False
 
     def _phase_at(self, frame_id):
         t = frame_id / self.fps if self.fps > 0 else 0.0
@@ -1335,6 +1351,8 @@ class CataractAnnotator:
     # ========================== 帧回写 ==========================
     def _commit_current_frame(self):
         """把当前界面状态写回内存（无变化时不做任何事）。"""
+        if self._suppress_commit:
+            return
         if self.cap is None or self.current_bgr is None:
             return
         self._apply_selected_incision_controls()
@@ -2210,7 +2228,7 @@ class CataractAnnotator:
             self.annotations[str(fid)] = fr
             merged += 1
         self.dirty = True
-        self.load_frame(self.frame_id)
+        self._load_frame_without_commit(self.frame_id)
         self.refresh_progress()
         self.status.config(text=f"重新推理完成，已更新 {merged} 帧（可 Ctrl+Z 撤销单帧结果）。")
         return True
